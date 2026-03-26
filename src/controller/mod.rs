@@ -180,6 +180,17 @@ impl Controller {
         self.tasks.get(id)
     }
 
+    /// Find the current rollout task assigned to a node, if any.
+    pub fn get_task_for_node(&self, node_id: &str) -> Option<&RolloutTask> {
+        self.tasks.list().into_iter().find(|t| t.target_node == node_id)
+    }
+
+    /// Look up a lease by id, returning `None` if not found or expired.
+    pub fn get_lease(&self, id: &str) -> Option<&Lease> {
+        let now = Utc::now();
+        self.leases.get(id, &now)
+    }
+
     pub fn list_reports_by_artifact(&self, artifact_id: &str) -> Vec<&Report> {
         self.reports.list_by_artifact(artifact_id)
     }
