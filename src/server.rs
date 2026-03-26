@@ -13,6 +13,14 @@ use crate::core::report::Report;
 use crate::core::score::RolloutDecision;
 
 /// Thread-safe shared controller state for use across axum handlers.
+///
+/// # v0 design notes
+/// - Lease creation (`issue_lease`) and task creation (`create_rollout_task`)
+///   are internal controller operations, not exposed as HTTP endpoints.
+///   An external orchestrator or CLI drives setup; agents only poll/ack/report.
+/// - `Arc<Mutex<Controller>>` serializes all requests through a single lock.
+///   This is acceptable for v0 single-instance use. For scale-out, consider
+///   `RwLock` or per-store sharding.
 pub type SharedController = Arc<Mutex<Controller>>;
 
 #[derive(Serialize)]
@@ -44,7 +52,7 @@ async fn register_artifact(
     State(ctrl): State<SharedController>,
     Json(artifact): Json<Artifact>,
 ) -> Response {
-    let mut ctrl = ctrl.lock().unwrap();
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
     match ctrl.register_artifact(artifact) {
         Ok(()) => StatusCode::CREATED.into_response(),
         Err(e) => error_response(e),
@@ -56,7 +64,7 @@ async fn get_rollout_task(
     State(ctrl): State<SharedController>,
     Path(node_id): Path<String>,
 ) -> Response {
-    let ctrl = ctrl.lock().unwrap();
+    let ctrl = ctrl.lock().expect("controller lock poisoned");
     match ctrl.get_task_for_node(&node_id) {
         Some(task) => Json(task.clone()).into_response(),
         None => (
@@ -74,7 +82,7 @@ async fn ack_lease(
     State(ctrl): State<SharedController>,
     Path(lease_id): Path<String>,
 ) -> Response {
-    let ctrl = ctrl.lock().unwrap();
+    let ctrl = ctrl.lock().expect("controller lock poisoned");
     match ctrl.get_lease(&lease_id) {
         Some(lease) => Json(lease.clone()).into_response(),
         None => (
@@ -92,7 +100,7 @@ async fn submit_report(
     State(ctrl): State<SharedController>,
     Json(report): Json<Report>,
 ) -> Response {
-    let mut ctrl = ctrl.lock().unwrap();
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
     match ctrl.accept_report(report) {
         Ok(decision) => Json(ReportResult { decision }).into_response(),
         Err(e) => error_response(e),
@@ -193,7 +201,7 @@ mod tests {
     async fn register_duplicate_artifact_returns_409() {
         let ctrl = shared_ctrl();
         {
-            let mut c = ctrl.lock().unwrap();
+            let mut c = ctrl.lock().expect("controller lock poisoned");
             c.register_artifact(Artifact::new(
                 "pkg",
                 "1.0.0",
@@ -221,7 +229,7 @@ mod tests {
     async fn get_task_returns_200() {
         let ctrl = shared_ctrl();
         {
-            let mut c = ctrl.lock().unwrap();
+            let mut c = ctrl.lock().expect("controller lock poisoned");
             c.register_artifact(Artifact::new(
                 "pkg",
                 "1.0.0",
@@ -275,7 +283,7 @@ mod tests {
     async fn ack_lease_returns_200() {
         let ctrl = shared_ctrl();
         {
-            let mut c = ctrl.lock().unwrap();
+            let mut c = ctrl.lock().expect("controller lock poisoned");
             c.register_artifact(Artifact::new(
                 "pkg",
                 "1.0.0",
@@ -320,7 +328,7 @@ mod tests {
     async fn submit_report_returns_decision() {
         let ctrl = shared_ctrl();
         {
-            let mut c = ctrl.lock().unwrap();
+            let mut c = ctrl.lock().expect("controller lock poisoned");
             c.register_artifact(Artifact::new(
                 "pkg",
                 "1.0.0",
