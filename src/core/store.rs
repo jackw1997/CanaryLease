@@ -80,6 +80,11 @@ impl LeaseStore {
     pub fn remove(&mut self, id: &str) -> Option<Lease> {
         self.items.remove(id)
     }
+
+    /// List all leases regardless of expiry.
+    pub fn list_all(&self) -> Vec<&Lease> {
+        self.items.values().collect()
+    }
 }
 
 /// In-memory store for `RolloutTask` objects, keyed by task id.

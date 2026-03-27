@@ -44,8 +44,29 @@ async fn main() -> Result<()> {
 
     info!(bind = %config.bind, lease_ttl = config.default_lease_ttl, soak = config.soak_duration, "starting controller");
 
-    let ctrl = Arc::new(Mutex::new(Controller::new()));
-    let app = server::router(ctrl);
+    // Load persisted state if available
+    let ctrl = if let Some(ref persist_path) = config.persist_path {
+        if persist_path.exists() {
+            info!(path = %persist_path.display(), "loading persisted controller state");
+            match Controller::load_from_file(persist_path) {
+                Ok(c) => {
+                    info!("controller state restored successfully");
+                    Arc::new(Mutex::new(c))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to load persisted state, starting fresh");
+                    Arc::new(Mutex::new(Controller::new()))
+                }
+            }
+        } else {
+            info!("no persisted state found, starting fresh");
+            Arc::new(Mutex::new(Controller::new()))
+        }
+    } else {
+        Arc::new(Mutex::new(Controller::new()))
+    };
+
+    let app = server::router(ctrl.clone(), config.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.bind)
         .await

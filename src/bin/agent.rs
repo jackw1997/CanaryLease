@@ -157,13 +157,101 @@ impl AgentRunner {
         self.state.lease_expires_at = Some(lease.expires_at);
         self.save_state()?;
 
-        // 2. Artifact ready (for now no-op / trust controller)
+        // 2. Download artifact
         self.state.state = ExecutionState::ArtifactReady;
         self.save_state()?;
 
-        // 3. Switching (for now no-op — real implementation would download + apply)
+        let artifact_path = match self.download_artifact(&task.artifact_id).await {
+            Ok(path) => {
+                info!(path = %path.display(), "artifact downloaded and verified");
+                path
+            }
+            Err(e) => {
+                warn!(error = %e, "artifact download failed — aborting");
+                self.state.state = ExecutionState::Interrupted;
+                self.save_state()?;
+                self.finalize_idle();
+                self.save_state()?;
+                return Ok(());
+            }
+        };
+
+        // 3. Backup current version + deploy new one
         self.state.state = ExecutionState::Switching;
         self.save_state()?;
+
+        // Run backup command if configured
+        if let Some(ref cmd) = self.config.backup_command {
+            info!(command = %cmd, "backing up current version");
+            let output = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("CANARYLEASE_ARTIFACT_ID", &task.artifact_id)
+                .env("CANARYLEASE_ARTIFACT_PATH", artifact_path.to_string_lossy().as_ref())
+                .output()
+                .await;
+            match output {
+                Ok(o) if o.status.success() => info!("backup completed"),
+                Ok(o) => warn!(
+                    exit_code = ?o.status.code(),
+                    stderr = %String::from_utf8_lossy(&o.stderr),
+                    "backup command failed — proceeding anyway (rollback may use restart)"
+                ),
+                Err(e) => warn!(error = %e, "failed to run backup command"),
+            }
+        }
+
+        // Run deploy command if configured
+        if let Some(ref cmd) = self.config.deploy_command {
+            info!(command = %cmd, "executing deploy");
+            let output = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("CANARYLEASE_ARTIFACT_PATH", artifact_path.to_string_lossy().as_ref())
+                .env("CANARYLEASE_ARTIFACT_ID", &task.artifact_id)
+                .env("CANARYLEASE_VERSION", &task.artifact_id) // best effort version
+                .output()
+                .await;
+            match output {
+                Ok(o) if o.status.success() => info!("deploy command succeeded"),
+                Ok(o) => {
+                    error!(
+                        exit_code = ?o.status.code(),
+                        stderr = %String::from_utf8_lossy(&o.stderr),
+                        "deploy command FAILED — rolling back"
+                    );
+                    let rollback_status = self.execute_rollback().await;
+                    self.state.state = ExecutionState::RolledBack;
+                    self.state.rollback_completed = rollback_status != RollbackStatus::Failed;
+                    self.save_state()?;
+                    self.state.state = ExecutionState::Reported;
+                    self.save_state()?;
+                    let report = self.build_report(&task.artifact_id, None, rollback_status, started_at);
+                    let decision = self.submit_report(&report).await;
+                    info!(?decision, "report submitted (deploy failed)");
+                    self.finalize_idle();
+                    self.save_state()?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    error!(error = %e, "failed to execute deploy command — rolling back");
+                    let rollback_status = self.execute_rollback().await;
+                    self.state.state = ExecutionState::RolledBack;
+                    self.state.rollback_completed = rollback_status != RollbackStatus::Failed;
+                    self.save_state()?;
+                    self.state.state = ExecutionState::Reported;
+                    self.save_state()?;
+                    let report = self.build_report(&task.artifact_id, None, rollback_status, started_at);
+                    let decision = self.submit_report(&report).await;
+                    info!(?decision, "report submitted (deploy exec error)");
+                    self.finalize_idle();
+                    self.save_state()?;
+                    return Ok(());
+                }
+            }
+        } else {
+            info!("no deploy_command configured, skipping deploy step");
+        }
 
         // 4. Smoke testing
         self.state.state = ExecutionState::SmokeTesting;
@@ -318,6 +406,101 @@ impl AgentRunner {
             Some(exp) => Utc::now() >= exp,
             None => true,
         }
+    }
+
+    /// Download artifact from controller and verify checksum.
+    async fn download_artifact(&self, artifact_id: &str) -> Result<std::path::PathBuf> {
+
+        let url = format!(
+            "{}/artifacts/{}/download",
+            self.config.controller_url, artifact_id
+        );
+
+        // Ensure staging directory exists
+        std::fs::create_dir_all(&self.config.staging_dir)
+            .context("creating staging directory")?;
+
+        let dest = self.config.staging_dir.join(artifact_id);
+
+        info!(url = %url, dest = %dest.display(), "downloading artifact");
+
+        let resp = self.client.get(&url).send().await?;
+
+        if resp.status() == reqwest::StatusCode::TEMPORARY_REDIRECT {
+            // Follow redirect for URL-based artifacts
+            if let Some(location) = resp.headers().get("location") {
+                let redirect_url = location.to_str()?;
+                info!(redirect = %redirect_url, "following redirect");
+                let resp2 = self.client.get(redirect_url).send().await?;
+                if !resp2.status().is_success() {
+                    bail!("redirect download failed: {}", resp2.status());
+                }
+                let expected_checksum = resp2.headers()
+                    .get("x-artifact-checksum")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let bytes = resp2.bytes().await?;
+                self.write_and_verify(&dest, &bytes, expected_checksum.as_deref())?;
+                return Ok(dest);
+            }
+        }
+
+        if !resp.status().is_success() {
+            bail!("artifact download failed: {}", resp.status());
+        }
+
+        let expected_checksum = resp.headers()
+            .get("x-artifact-checksum")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        let bytes = resp.bytes().await?;
+        self.write_and_verify(&dest, &bytes, expected_checksum.as_deref())?;
+        Ok(dest)
+    }
+
+    /// Write bytes to file and verify SHA-256 checksum.
+    fn write_and_verify(
+        &self,
+        dest: &std::path::Path,
+        data: &[u8],
+        expected_checksum: Option<&str>,
+    ) -> Result<()> {
+        use sha2::{Sha256, Digest};
+        use std::io::Write;
+
+        // Write to temp file then rename
+        let tmp = dest.with_extension("tmp");
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+
+        // Verify checksum if provided
+        if let Some(expected) = expected_checksum {
+            if !expected.is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(data);
+                let actual = format!("sha256:{:x}", hasher.finalize());
+                let expected_normalized = if expected.starts_with("sha256:") {
+                    expected.to_string()
+                } else {
+                    format!("sha256:{}", expected)
+                };
+                if actual != expected_normalized {
+                    let _ = std::fs::remove_file(&tmp);
+                    bail!(
+                        "checksum mismatch: expected {} got {}",
+                        expected_normalized,
+                        actual
+                    );
+                }
+                info!("checksum verified: {}", actual);
+            }
+        }
+
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
     }
 
     fn build_report(

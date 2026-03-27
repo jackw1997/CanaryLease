@@ -49,69 +49,7 @@ fn error_response(err: ControllerError) -> Response {
     (status, Json(ErrorBody { error: err.to_string() })).into_response()
 }
 
-/// POST /artifacts — register a candidate or stable artifact.
-async fn register_artifact(
-    State(ctrl): State<SharedController>,
-    Json(artifact): Json<Artifact>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    match ctrl.register_artifact(artifact) {
-        Ok(()) => StatusCode::CREATED.into_response(),
-        Err(e) => error_response(e),
-    }
-}
-
-/// GET /nodes/:id/rollout-task — agent polls for its current rollout task.
-async fn get_rollout_task(
-    State(ctrl): State<SharedController>,
-    Path(node_id): Path<String>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    // Record heartbeat on every poll
-    ctrl.node_heartbeat(&node_id);
-    match ctrl.get_task_for_node(&node_id) {
-        Some(task) => Json(task.clone()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody {
-                error: format!("no rollout task for node: {node_id}"),
-            }),
-        )
-            .into_response(),
-    }
-}
-
-/// POST /leases/:id/ack — agent acknowledges an accepted lease.
-async fn ack_lease(
-    State(ctrl): State<SharedController>,
-    Path(lease_id): Path<String>,
-) -> Response {
-    let ctrl = ctrl.lock().expect("controller lock poisoned");
-    match ctrl.get_lease(&lease_id) {
-        Some(lease) => Json(lease.clone()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody {
-                error: format!("lease not found or expired: {lease_id}"),
-            }),
-        )
-            .into_response(),
-    }
-}
-
-/// POST /reports — agent submits a rollout result.
-async fn submit_report(
-    State(ctrl): State<SharedController>,
-    Json(report): Json<Report>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    match ctrl.accept_report(report) {
-        Ok(decision) => Json(ReportResult { decision }).into_response(),
-        Err(e) => error_response(e),
-    }
-}
-
-// ── Admin API ───────────────────────────────────────────────────
+// ── Admin API request types ─────────────────────────────────────
 
 #[derive(Deserialize)]
 struct IssueLease {
@@ -127,80 +65,7 @@ struct CreateTask {
     smoke_profile: String,
 }
 
-/// POST /admin/leases — issue a lease for a node.
-async fn admin_issue_lease(
-    State(ctrl): State<SharedController>,
-    Json(req): Json<IssueLease>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    match ctrl.issue_lease(&req.node_id, &req.artifact_id, req.ttl_seconds) {
-        Ok(lease) => (StatusCode::CREATED, Json(lease)).into_response(),
-        Err(e) => error_response(e),
-    }
-}
-
-/// POST /admin/tasks — create a rollout task.
-async fn admin_create_task(
-    State(ctrl): State<SharedController>,
-    Json(req): Json<CreateTask>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    match ctrl.create_rollout_task(&req.target_node, &req.artifact_id, &req.smoke_profile) {
-        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
-        Err(e) => error_response(e),
-    }
-}
-
-/// GET /admin/reports/:artifact_id — list reports for an artifact.
-async fn admin_list_reports(
-    State(ctrl): State<SharedController>,
-    Path(artifact_id): Path<String>,
-) -> Response {
-    let ctrl = ctrl.lock().expect("controller lock poisoned");
-    let reports: Vec<&Report> = ctrl.list_reports_by_artifact(&artifact_id);
-    let owned: Vec<Report> = reports.into_iter().cloned().collect();
-    Json(owned).into_response()
-}
-
-/// POST /admin/nodes — register a node.
-async fn admin_register_node(
-    State(ctrl): State<SharedController>,
-    Json(node): Json<crate::core::node::Node>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    ctrl.register_node(node);
-    StatusCode::CREATED.into_response()
-}
-
-/// GET /admin/nodes — list all nodes.
-async fn admin_list_nodes(
-    State(ctrl): State<SharedController>,
-) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    let nodes = ctrl.list_nodes();
-    Json(nodes).into_response()
-}
-
-/// GET /admin/promotions — list all promotion records.
-async fn admin_list_promotions(
-    State(ctrl): State<SharedController>,
-) -> Response {
-    let ctrl = ctrl.lock().expect("controller lock poisoned");
-    let promos: Vec<&crate::controller::PromotionRecord> = ctrl.list_promotions().iter().collect();
-    let owned: Vec<crate::controller::PromotionRecord> = promos.into_iter().cloned().collect();
-    Json(owned).into_response()
-}
-
-/// GET /admin/artifacts — list all registered artifacts.
-async fn admin_list_artifacts(
-    State(ctrl): State<SharedController>,
-) -> Response {
-    let ctrl = ctrl.lock().expect("controller lock poisoned");
-    let artifacts: Vec<Artifact> = ctrl.get_all_artifacts().into_iter().cloned().collect();
-    Json(artifacts).into_response()
-}
-
-/// POST /admin/rollout — convenience: register artifact + issue lease + create task in one call.
+/// Rollout request/response types.
 #[derive(Deserialize)]
 struct RolloutRequest {
     artifact: Artifact,
@@ -215,37 +80,80 @@ struct RolloutResponse {
     tasks: Vec<RolloutTask>,
 }
 
-async fn admin_start_rollout(
-    State(ctrl): State<SharedController>,
-    Json(req): Json<RolloutRequest>,
+use crate::config::ControllerConfig;
+
+/// Shared app state including controller and config.
+#[derive(Clone)]
+pub struct AppState {
+    pub ctrl: SharedController,
+    pub config: ControllerConfig,
+}
+
+/// GET /artifacts/:id/download — serve artifact file to agents.
+async fn download_artifact(
+    State(state): State<AppState>,
+    Path(artifact_id): Path<String>,
 ) -> Response {
-    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
-    let ttl = req.lease_ttl_seconds.unwrap_or(900);
-    let artifact_id = req.artifact.id.clone();
+    let ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    let artifact = match ctrl.get_artifact(&artifact_id) {
+        Some(a) => a.clone(),
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody { error: format!("artifact not found: {artifact_id}") }),
+            ).into_response();
+        }
+    };
+    drop(ctrl);
 
-    // Register artifact (ignore duplicate)
-    let _ = ctrl.register_artifact(req.artifact);
-
-    let mut tasks = Vec::new();
-    for node_id in &req.target_nodes {
-        // Issue lease
-        match ctrl.issue_lease(node_id, &artifact_id, ttl) {
-            Ok(_lease) => {
-                // Create task
-                match ctrl.create_rollout_task(node_id, &artifact_id, &req.smoke_profile) {
-                    Ok(task) => tasks.push(task),
-                    Err(e) => {
-                        return error_response(e);
-                    }
+    // Try to serve from artifact_dir
+    if let Some(ref artifact_dir) = state.config.artifact_dir {
+        // Try location as relative path within artifact_dir
+        let file_path = artifact_dir.join(&artifact.location);
+        if file_path.exists() {
+            match std::fs::read(&file_path) {
+                Ok(data) => {
+                    return (
+                        StatusCode::OK,
+                        [
+                            ("content-type", "application/octet-stream"),
+                            ("x-artifact-checksum", artifact.checksum.as_str()),
+                            ("x-artifact-version", artifact.version.as_str()),
+                        ],
+                        data,
+                    ).into_response();
                 }
-            }
-            Err(e) => {
-                return error_response(e);
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorBody { error: format!("failed to read artifact file: {e}") }),
+                    ).into_response();
+                }
             }
         }
     }
 
-    (StatusCode::CREATED, Json(RolloutResponse { artifact_id, tasks })).into_response()
+    // If location is a URL, return redirect
+    if artifact.location.starts_with("http://") || artifact.location.starts_with("https://") {
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [("location", artifact.location.as_str())],
+        ).into_response();
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorBody { error: format!("artifact file not found for: {artifact_id}") }),
+    ).into_response()
+}
+
+/// Helper: persist controller state after mutations.
+fn persist_state(ctrl: &Controller, config: &ControllerConfig) {
+    if let Some(ref path) = config.persist_path {
+        if let Err(e) = ctrl.save_to_file(path) {
+            tracing::error!(error = %e, "failed to persist controller state");
+        }
+    }
 }
 
 /// GET /health — simple health check.
@@ -254,21 +162,179 @@ async fn health() -> &'static str {
 }
 
 /// Build the axum router with all v0 API routes.
-pub fn router(state: SharedController) -> Router {
+pub fn router(state: SharedController, config: ControllerConfig) -> Router {
+    let app_state = AppState { ctrl: state, config };
     Router::new()
         .route("/health", get(health))
-        .route("/artifacts", post(register_artifact))
-        .route("/nodes/:id/rollout-task", get(get_rollout_task))
-        .route("/leases/:id/ack", post(ack_lease))
-        .route("/reports", post(submit_report))
-        .route("/admin/leases", post(admin_issue_lease))
-        .route("/admin/tasks", post(admin_create_task))
-        .route("/admin/reports/:artifact_id", get(admin_list_reports))
-        .route("/admin/nodes", post(admin_register_node).get(admin_list_nodes))
-        .route("/admin/artifacts", get(admin_list_artifacts))
-        .route("/admin/promotions", get(admin_list_promotions))
-        .route("/admin/rollout", post(admin_start_rollout))
-        .with_state(state)
+        .route("/artifacts", post(register_artifact_with_persist))
+        .route("/artifacts/:id/download", get(download_artifact))
+        .route("/nodes/:id/rollout-task", get(get_rollout_task_app))
+        .route("/leases/:id/ack", post(ack_lease_app))
+        .route("/reports", post(submit_report_with_persist))
+        .route("/admin/leases", post(admin_issue_lease_app))
+        .route("/admin/tasks", post(admin_create_task_app))
+        .route("/admin/reports/:artifact_id", get(admin_list_reports_app))
+        .route("/admin/nodes", post(admin_register_node_app).get(admin_list_nodes_app))
+        .route("/admin/artifacts", get(admin_list_artifacts_app))
+        .route("/admin/promotions", get(admin_list_promotions_app))
+        .route("/admin/rollout", post(admin_start_rollout_with_persist))
+        .with_state(app_state)
+}
+
+// ── AppState-based handler wrappers (persist after mutations) ──
+
+async fn register_artifact_with_persist(
+    State(state): State<AppState>,
+    Json(artifact): Json<Artifact>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    match ctrl.register_artifact(artifact) {
+        Ok(()) => {
+            persist_state(&ctrl, &state.config);
+            StatusCode::CREATED.into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn get_rollout_task_app(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    ctrl.node_heartbeat(&node_id);
+    match ctrl.get_task_for_node(&node_id) {
+        Some(task) => Json(task.clone()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody { error: format!("no rollout task for node: {node_id}") }),
+        ).into_response(),
+    }
+}
+
+async fn ack_lease_app(
+    State(state): State<AppState>,
+    Path(lease_id): Path<String>,
+) -> Response {
+    let ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    match ctrl.get_lease(&lease_id) {
+        Some(lease) => Json(lease.clone()).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody { error: format!("lease not found or expired: {lease_id}") }),
+        ).into_response(),
+    }
+}
+
+async fn submit_report_with_persist(
+    State(state): State<AppState>,
+    Json(report): Json<Report>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    match ctrl.accept_report(report) {
+        Ok(decision) => {
+            persist_state(&ctrl, &state.config);
+            Json(ReportResult { decision }).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn admin_issue_lease_app(
+    State(state): State<AppState>,
+    Json(req): Json<IssueLease>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    match ctrl.issue_lease(&req.node_id, &req.artifact_id, req.ttl_seconds) {
+        Ok(lease) => {
+            persist_state(&ctrl, &state.config);
+            (StatusCode::CREATED, Json(lease)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn admin_create_task_app(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTask>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    match ctrl.create_rollout_task(&req.target_node, &req.artifact_id, &req.smoke_profile) {
+        Ok(task) => {
+            persist_state(&ctrl, &state.config);
+            (StatusCode::CREATED, Json(task)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn admin_list_reports_app(
+    State(state): State<AppState>,
+    Path(artifact_id): Path<String>,
+) -> Response {
+    let ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    let reports: Vec<Report> = ctrl.list_reports_by_artifact(&artifact_id).into_iter().cloned().collect();
+    Json(reports).into_response()
+}
+
+async fn admin_register_node_app(
+    State(state): State<AppState>,
+    Json(node): Json<crate::core::node::Node>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    ctrl.register_node(node);
+    persist_state(&ctrl, &state.config);
+    StatusCode::CREATED.into_response()
+}
+
+async fn admin_list_nodes_app(
+    State(state): State<AppState>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    let nodes = ctrl.list_nodes();
+    Json(nodes).into_response()
+}
+
+async fn admin_list_artifacts_app(
+    State(state): State<AppState>,
+) -> Response {
+    let ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    let artifacts: Vec<Artifact> = ctrl.get_all_artifacts().into_iter().cloned().collect();
+    Json(artifacts).into_response()
+}
+
+async fn admin_list_promotions_app(
+    State(state): State<AppState>,
+) -> Response {
+    let ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    let promos: Vec<crate::controller::PromotionRecord> = ctrl.list_promotions().to_vec();
+    Json(promos).into_response()
+}
+
+async fn admin_start_rollout_with_persist(
+    State(state): State<AppState>,
+    Json(req): Json<RolloutRequest>,
+) -> Response {
+    let mut ctrl = state.ctrl.lock().expect("controller lock poisoned");
+    let ttl = req.lease_ttl_seconds.unwrap_or(900);
+    let artifact_id = req.artifact.id.clone();
+    let _ = ctrl.register_artifact(req.artifact);
+
+    let mut tasks = Vec::new();
+    for node_id in &req.target_nodes {
+        match ctrl.issue_lease(node_id, &artifact_id, ttl) {
+            Ok(_lease) => {
+                match ctrl.create_rollout_task(node_id, &artifact_id, &req.smoke_profile) {
+                    Ok(task) => tasks.push(task),
+                    Err(e) => return error_response(e),
+                }
+            }
+            Err(e) => return error_response(e),
+        }
+    }
+
+    persist_state(&ctrl, &state.config);
+    (StatusCode::CREATED, Json(RolloutResponse { artifact_id, tasks })).into_response()
 }
 
 #[cfg(test)]
@@ -341,7 +407,7 @@ mod tests {
     #[tokio::test]
     async fn register_artifact_returns_201() {
         let ctrl = shared_ctrl();
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(json_request("POST", "/artifacts", candidate_json("pkg")))
@@ -365,7 +431,7 @@ mod tests {
             ))
             .unwrap();
         }
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(json_request("POST", "/artifacts", candidate_json("pkg")))
@@ -395,7 +461,7 @@ mod tests {
             c.issue_lease("node-a", "pkg", 600).unwrap();
             c.create_rollout_task("node-a", "pkg", "smoke").unwrap();
         }
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(
@@ -416,7 +482,7 @@ mod tests {
     #[tokio::test]
     async fn get_task_unknown_node_returns_404() {
         let ctrl = shared_ctrl();
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(
@@ -448,7 +514,7 @@ mod tests {
             .unwrap();
             c.issue_lease("node-a", "pkg", 600).unwrap();
         }
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(empty_post("/leases/lease-1/ack"))
@@ -464,7 +530,7 @@ mod tests {
     #[tokio::test]
     async fn ack_lease_unknown_returns_404() {
         let ctrl = shared_ctrl();
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(empty_post("/leases/nope/ack"))
@@ -492,7 +558,7 @@ mod tests {
             ))
             .unwrap();
         }
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(json_request(
@@ -511,7 +577,7 @@ mod tests {
     #[tokio::test]
     async fn submit_report_unknown_artifact_returns_404() {
         let ctrl = shared_ctrl();
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(json_request(
@@ -530,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_json_returns_400() {
         let ctrl = shared_ctrl();
-        let app = router(ctrl);
+        let app = router(ctrl, ControllerConfig::default());
 
         let resp = app
             .oneshot(json_request(

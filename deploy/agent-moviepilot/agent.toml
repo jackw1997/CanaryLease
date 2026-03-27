@@ -7,7 +7,18 @@ poll_interval = 30
 state_file = "/var/lib/canarylease/state.json"
 log_level = "info"
 soak_duration = 120
-rollback_command = "docker restart moviepilot"
+staging_dir = "/tmp/canarylease-staging"
+label = "NAS MoviePilot LXC"
+tags = ["docker", "media"]
+
+# Deploy: pull new image, stop old container, start new one
+deploy_command = "docker compose -f /opt/moviepilot/docker-compose.yml pull && docker compose -f /opt/moviepilot/docker-compose.yml up -d --force-recreate"
+
+# Backup: tag current image as stable before deploy
+backup_command = "docker tag $(docker inspect moviepilot --format='{{.Image}}') moviepilot:pre-update-stable 2>/dev/null || true"
+
+# Rollback: restore stable image and restart
+rollback_command = "docker tag moviepilot:pre-update-stable $(docker inspect moviepilot --format='{{.Config.Image}}') 2>/dev/null; docker compose -f /opt/moviepilot/docker-compose.yml up -d --force-recreate"
 
 [[smoke]]
 name = "moviepilot-health"
@@ -27,7 +38,7 @@ critical = true
 
 [[smoke.checks]]
 name = "process_alive"
-command = "pgrep -f moviepilot || docker ps --filter name=moviepilot --format '{{.Status}}' | grep -q Up"
+command = "docker ps -q --filter name=^moviepilot$ --filter status=running | grep -q ."
 expect_exit = 0
 critical = true
 

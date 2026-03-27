@@ -4,10 +4,21 @@
 node_id = "openwrt-mihomo"
 controller_url = "http://192.168.10.181:3100"
 poll_interval = 30
-state_file = "/var/lib/canarylease/state.json"
+state_file = "/tmp/canarylease-state.json"
 log_level = "info"
 soak_duration = 180
-rollback_command = "/etc/init.d/mihomo restart"
+staging_dir = "/tmp/canarylease-staging"
+label = "OpenWrt mihomo VM"
+tags = ["proxy", "network"]
+
+# Deploy: stop service, copy new binary, start service
+deploy_command = "/etc/init.d/mihomo stop; cp $CANARYLEASE_ARTIFACT_PATH /usr/bin/mihomo && chmod +x /usr/bin/mihomo && /etc/init.d/mihomo start"
+
+# Backup: save current binary before deploy
+backup_command = "cp /usr/bin/mihomo /tmp/mihomo.stable"
+
+# Rollback: restore old binary and restart
+rollback_command = "cp /tmp/mihomo.stable /usr/bin/mihomo && chmod +x /usr/bin/mihomo && /etc/init.d/mihomo restart"
 
 [[smoke]]
 name = "mihomo-proxy-health"

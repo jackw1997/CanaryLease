@@ -72,6 +72,19 @@ pub struct PromotionRecord {
 use serde::Serialize;
 use serde::Deserialize;
 
+/// Serializable snapshot of controller state.
+#[derive(Debug, Serialize, Deserialize)]
+struct ControllerSnapshot {
+    artifacts: Vec<Artifact>,
+    leases: Vec<crate::core::lease::Lease>,
+    tasks: Vec<RolloutTask>,
+    reports: Vec<Report>,
+    nodes: Vec<Node>,
+    promotions: Vec<PromotionRecord>,
+    next_lease_id: u64,
+    next_task_id: u64,
+}
+
 impl Controller {
     pub fn new() -> Self {
         Self {
@@ -86,6 +99,56 @@ impl Controller {
             promotions: Vec::new(),
             stale_threshold_secs: 120,
         }
+    }
+
+    /// Save controller state to a JSON file (atomic write).
+    pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = ControllerSnapshot {
+            artifacts: self.artifacts.list().into_iter().cloned().collect(),
+            leases: self.leases.list_all().into_iter().cloned().collect(),
+            tasks: self.tasks.list().into_iter().cloned().collect(),
+            reports: self.reports.list_all().to_vec(),
+            nodes: self.nodes.list().into_iter().cloned().collect(),
+            promotions: self.promotions.clone(),
+            next_lease_id: self.next_lease_id,
+            next_task_id: self.next_task_id,
+        };
+
+        let json = serde_json::to_string_pretty(&snapshot)?;
+        let tmp = path.with_extension("tmp");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&tmp, &json)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Load controller state from a JSON file.
+    pub fn load_from_file(path: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let json = std::fs::read_to_string(path)?;
+        let snapshot: ControllerSnapshot = serde_json::from_str(&json)?;
+
+        let mut ctrl = Self::new();
+        for a in snapshot.artifacts {
+            ctrl.artifacts.insert(a);
+        }
+        for l in snapshot.leases {
+            ctrl.leases.insert(l);
+        }
+        for t in snapshot.tasks {
+            ctrl.tasks.insert(t);
+        }
+        for r in snapshot.reports {
+            ctrl.reports.append(r);
+        }
+        for n in snapshot.nodes {
+            ctrl.nodes.upsert(n);
+        }
+        ctrl.promotions = snapshot.promotions;
+        ctrl.next_lease_id = snapshot.next_lease_id;
+        ctrl.next_task_id = snapshot.next_task_id;
+        Ok(ctrl)
     }
 
     /// Register an artifact. Returns error if an artifact with the same id

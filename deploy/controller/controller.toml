@@ -5,3 +5,5 @@ bind = "0.0.0.0:3100"
 default_lease_ttl = 900       # 15 min default lease
 soak_duration = 300            # 5 min soak observation
 log_level = "info"
+artifact_dir = "/Volumes/clawdbot/canarylease/artifacts"
+persist_path = "/Volumes/clawdbot/canarylease/controller-state.json"

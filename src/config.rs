@@ -16,6 +16,10 @@ pub struct ControllerConfig {
     /// Log level (trace, debug, info, warn, error).
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// Directory containing artifact files to serve to agents.
+    pub artifact_dir: Option<PathBuf>,
+    /// Path to persist controller state (JSON snapshot).
+    pub persist_path: Option<PathBuf>,
 }
 
 impl Default for ControllerConfig {
@@ -25,6 +29,8 @@ impl Default for ControllerConfig {
             default_lease_ttl: default_lease_ttl(),
             soak_duration: default_soak_duration(),
             log_level: default_log_level(),
+            artifact_dir: None,
+            persist_path: None,
         }
     }
 }
@@ -57,10 +63,25 @@ pub struct AgentConfig {
     pub soak_duration: Option<u64>,
     /// Rollback command to execute when smoke fails or soak anomaly detected.
     pub rollback_command: Option<String>,
+    /// Deploy/install command to execute during Switching state.
+    /// Env vars: CANARYLEASE_ARTIFACT_PATH, CANARYLEASE_VERSION, CANARYLEASE_ARTIFACT_ID
+    pub deploy_command: Option<String>,
+    /// Backup command to run BEFORE deploy (saves current stable version).
+    /// Env vars: CANARYLEASE_ARTIFACT_ID, CANARYLEASE_VERSION
+    pub backup_command: Option<String>,
+    /// Local directory to stage downloaded artifacts.
+    #[serde(default = "default_staging_dir")]
+    pub staging_dir: PathBuf,
+    /// Node label for self-registration.
+    pub label: Option<String>,
+    /// Node tags for self-registration.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 fn default_poll_interval() -> u64 { 30 }
 fn default_state_file() -> PathBuf { PathBuf::from("/var/lib/canarylease/state.json") }
+fn default_staging_dir() -> PathBuf { PathBuf::from("/tmp/canarylease-staging") }
 
 /// A smoke test profile containing multiple checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +191,11 @@ critical = false
             log_level: "info".into(),
             soak_duration: None,
             rollback_command: None,
+            deploy_command: None,
+            backup_command: None,
+            staging_dir: PathBuf::from("/tmp/canarylease-staging"),
+            label: None,
+            tags: vec![],
         };
         assert!(cfg.find_smoke_profile("alpha").is_some());
         assert!(cfg.find_smoke_profile("beta").is_some());
