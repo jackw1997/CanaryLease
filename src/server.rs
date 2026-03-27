@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::controller::{Controller, ControllerError};
 use crate::core::artifact::Artifact;
 use crate::core::report::Report;
+use crate::core::rollout::RolloutTask;
 use crate::core::score::RolloutDecision;
 use serde::Deserialize;
 
@@ -65,7 +66,9 @@ async fn get_rollout_task(
     State(ctrl): State<SharedController>,
     Path(node_id): Path<String>,
 ) -> Response {
-    let ctrl = ctrl.lock().expect("controller lock poisoned");
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
+    // Record heartbeat on every poll
+    ctrl.node_heartbeat(&node_id);
     match ctrl.get_task_for_node(&node_id) {
         Some(task) => Json(task.clone()).into_response(),
         None => (
@@ -159,6 +162,92 @@ async fn admin_list_reports(
     Json(owned).into_response()
 }
 
+/// POST /admin/nodes — register a node.
+async fn admin_register_node(
+    State(ctrl): State<SharedController>,
+    Json(node): Json<crate::core::node::Node>,
+) -> Response {
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
+    ctrl.register_node(node);
+    StatusCode::CREATED.into_response()
+}
+
+/// GET /admin/nodes — list all nodes.
+async fn admin_list_nodes(
+    State(ctrl): State<SharedController>,
+) -> Response {
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
+    let nodes = ctrl.list_nodes();
+    Json(nodes).into_response()
+}
+
+/// GET /admin/promotions — list all promotion records.
+async fn admin_list_promotions(
+    State(ctrl): State<SharedController>,
+) -> Response {
+    let ctrl = ctrl.lock().expect("controller lock poisoned");
+    let promos: Vec<&crate::controller::PromotionRecord> = ctrl.list_promotions().iter().collect();
+    let owned: Vec<crate::controller::PromotionRecord> = promos.into_iter().cloned().collect();
+    Json(owned).into_response()
+}
+
+/// GET /admin/artifacts — list all registered artifacts.
+async fn admin_list_artifacts(
+    State(ctrl): State<SharedController>,
+) -> Response {
+    let ctrl = ctrl.lock().expect("controller lock poisoned");
+    let artifacts: Vec<Artifact> = ctrl.get_all_artifacts().into_iter().cloned().collect();
+    Json(artifacts).into_response()
+}
+
+/// POST /admin/rollout — convenience: register artifact + issue lease + create task in one call.
+#[derive(Deserialize)]
+struct RolloutRequest {
+    artifact: Artifact,
+    target_nodes: Vec<String>,
+    smoke_profile: String,
+    lease_ttl_seconds: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct RolloutResponse {
+    artifact_id: String,
+    tasks: Vec<RolloutTask>,
+}
+
+async fn admin_start_rollout(
+    State(ctrl): State<SharedController>,
+    Json(req): Json<RolloutRequest>,
+) -> Response {
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
+    let ttl = req.lease_ttl_seconds.unwrap_or(900);
+    let artifact_id = req.artifact.id.clone();
+
+    // Register artifact (ignore duplicate)
+    let _ = ctrl.register_artifact(req.artifact);
+
+    let mut tasks = Vec::new();
+    for node_id in &req.target_nodes {
+        // Issue lease
+        match ctrl.issue_lease(node_id, &artifact_id, ttl) {
+            Ok(_lease) => {
+                // Create task
+                match ctrl.create_rollout_task(node_id, &artifact_id, &req.smoke_profile) {
+                    Ok(task) => tasks.push(task),
+                    Err(e) => {
+                        return error_response(e);
+                    }
+                }
+            }
+            Err(e) => {
+                return error_response(e);
+            }
+        }
+    }
+
+    (StatusCode::CREATED, Json(RolloutResponse { artifact_id, tasks })).into_response()
+}
+
 /// GET /health — simple health check.
 async fn health() -> &'static str {
     "ok"
@@ -175,6 +264,10 @@ pub fn router(state: SharedController) -> Router {
         .route("/admin/leases", post(admin_issue_lease))
         .route("/admin/tasks", post(admin_create_task))
         .route("/admin/reports/:artifact_id", get(admin_list_reports))
+        .route("/admin/nodes", post(admin_register_node).get(admin_list_nodes))
+        .route("/admin/artifacts", get(admin_list_artifacts))
+        .route("/admin/promotions", get(admin_list_promotions))
+        .route("/admin/rollout", post(admin_start_rollout))
         .with_state(state)
 }
 

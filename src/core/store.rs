@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 
 use super::artifact::Artifact;
 use super::lease::Lease;
+use super::node::Node;
 use super::report::Report;
 use super::rollout::RolloutTask;
 
@@ -26,6 +27,11 @@ impl ArtifactStore {
     /// Get an artifact by id.
     pub fn get(&self, id: &str) -> Option<&Artifact> {
         self.items.get(id)
+    }
+
+    /// Get a mutable reference to an artifact by id.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Artifact> {
+        self.items.get_mut(id)
     }
 
     /// List all stored artifacts.
@@ -140,6 +146,51 @@ impl ReportStore {
     /// List all stored reports.
     pub fn list_all(&self) -> &[Report] {
         &self.items
+    }
+}
+
+/// In-memory store for `Node` objects, keyed by node id.
+#[derive(Debug, Default)]
+pub struct NodeStore {
+    items: HashMap<String, Node>,
+}
+
+impl NodeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or update a node.
+    pub fn upsert(&mut self, node: Node) {
+        self.items.insert(node.id.clone(), node);
+    }
+
+    /// Get a node by id.
+    pub fn get(&self, id: &str) -> Option<&Node> {
+        self.items.get(id)
+    }
+
+    /// Get a mutable reference to a node by id.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Node> {
+        self.items.get_mut(id)
+    }
+
+    /// List all nodes.
+    pub fn list(&self) -> Vec<&Node> {
+        self.items.values().collect()
+    }
+
+    /// List nodes matching all given tags.
+    pub fn list_by_tags(&self, tags: &[String]) -> Vec<&Node> {
+        self.items
+            .values()
+            .filter(|n| tags.iter().all(|t| n.tags.contains(t)))
+            .collect()
+    }
+
+    /// Remove a node by id.
+    pub fn remove(&mut self, id: &str) -> Option<Node> {
+        self.items.remove(id)
     }
 }
 

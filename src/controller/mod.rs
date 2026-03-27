@@ -4,10 +4,11 @@ use chrono::{Duration, Utc};
 
 use crate::core::artifact::Artifact;
 use crate::core::lease::{Lease, LeaseAction};
+use crate::core::node::Node;
 use crate::core::report::Report;
 use crate::core::rollout::RolloutTask;
 use crate::core::score::{compute_score, decide, RolloutDecision, ScoreInputs, ScoringWeights};
-use crate::core::store::{ArtifactStore, LeaseStore, ReportStore, RolloutTaskStore};
+use crate::core::store::{ArtifactStore, LeaseStore, NodeStore, ReportStore, RolloutTaskStore};
 
 /// Errors produced by controller operations.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,10 +49,28 @@ pub struct Controller {
     leases: LeaseStore,
     tasks: RolloutTaskStore,
     reports: ReportStore,
+    nodes: NodeStore,
     weights: ScoringWeights,
     next_lease_id: u64,
     next_task_id: u64,
+    /// Promotion log: (artifact_id, timestamp, decision)
+    promotions: Vec<PromotionRecord>,
+    /// Stale node threshold in seconds (default 120).
+    pub stale_threshold_secs: i64,
 }
+
+/// A record of a promotion decision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromotionRecord {
+    pub artifact_id: String,
+    pub node_id: String,
+    pub decision: RolloutDecision,
+    pub score: f64,
+    pub timestamp: chrono::DateTime<Utc>,
+}
+
+use serde::Serialize;
+use serde::Deserialize;
 
 impl Controller {
     pub fn new() -> Self {
@@ -60,9 +79,12 @@ impl Controller {
             leases: LeaseStore::new(),
             tasks: RolloutTaskStore::new(),
             reports: ReportStore::new(),
+            nodes: NodeStore::new(),
             weights: ScoringWeights::default(),
             next_lease_id: 1,
             next_task_id: 1,
+            promotions: Vec::new(),
+            stale_threshold_secs: 120,
         }
     }
 
@@ -147,7 +169,8 @@ impl Controller {
     }
 
     /// Accept a report from a node agent, compute the rollout score, and
-    /// return a decision.
+    /// return a decision. On PromoteEligible, marks the artifact as Stable and
+    /// updates the node's stable_artifact. Cleans up the completed task.
     pub fn accept_report(&mut self, report: Report) -> Result<RolloutDecision, ControllerError> {
         if self.artifacts.get(&report.artifact_id).is_none() {
             return Err(ControllerError::ArtifactNotFound(
@@ -166,6 +189,38 @@ impl Controller {
         let score = compute_score(&inputs, &self.weights);
         let decision = decide(score, &report);
 
+        // Record promotion
+        self.promotions.push(PromotionRecord {
+            artifact_id: report.artifact_id.clone(),
+            node_id: report.node_id.clone(),
+            decision,
+            score,
+            timestamp: Utc::now(),
+        });
+
+        // On PromoteEligible: mark artifact as Stable, update node
+        if decision == RolloutDecision::PromoteEligible {
+            // Update artifact channel to Stable
+            if let Some(artifact) = self.artifacts.get_mut(&report.artifact_id) {
+                artifact.channel = crate::core::artifact::ArtifactChannel::Stable;
+            }
+            // Update node's stable_artifact
+            if let Some(node) = self.nodes.get_mut(&report.node_id) {
+                node.stable_artifact = Some(report.artifact_id.clone());
+            }
+        }
+
+        // Clean up completed task for this node
+        let task_to_remove: Option<String> = self
+            .tasks
+            .list()
+            .into_iter()
+            .find(|t| t.target_node == report.node_id && t.artifact_id == report.artifact_id)
+            .map(|t| t.id.clone());
+        if let Some(task_id) = task_to_remove {
+            self.tasks.remove(&task_id);
+        }
+
         self.reports.append(report);
         Ok(decision)
     }
@@ -174,6 +229,10 @@ impl Controller {
 
     pub fn get_artifact(&self, id: &str) -> Option<&Artifact> {
         self.artifacts.get(id)
+    }
+
+    pub fn get_all_artifacts(&self) -> Vec<&Artifact> {
+        self.artifacts.list()
     }
 
     pub fn get_task(&self, id: &str) -> Option<&RolloutTask> {
@@ -193,6 +252,48 @@ impl Controller {
 
     pub fn list_reports_by_artifact(&self, artifact_id: &str) -> Vec<&Report> {
         self.reports.list_by_artifact(artifact_id)
+    }
+
+    // ── node management ─────────────────────────────────────────────
+
+    /// Register or update a node.
+    pub fn register_node(&mut self, node: Node) {
+        self.nodes.upsert(node);
+    }
+
+    /// Record a heartbeat (poll) from a node.
+    pub fn node_heartbeat(&mut self, node_id: &str) {
+        let now = Utc::now();
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.touch(now, self.stale_threshold_secs);
+        }
+        // If node not registered, silently ignore (agent will register itself)
+    }
+
+    /// List all nodes with refreshed status.
+    pub fn list_nodes(&mut self) -> Vec<Node> {
+        let now = Utc::now();
+        let threshold = self.stale_threshold_secs;
+        let mut nodes: Vec<Node> = self.nodes.list().into_iter().cloned().collect();
+        for node in &mut nodes {
+            node.refresh_status(&now, threshold);
+        }
+        nodes
+    }
+
+    /// Get a node by id.
+    pub fn get_node(&self, id: &str) -> Option<&Node> {
+        self.nodes.get(id)
+    }
+
+    /// List promotion records.
+    pub fn list_promotions(&self) -> &[PromotionRecord] {
+        &self.promotions
+    }
+
+    /// List promotions for a specific artifact.
+    pub fn promotions_for_artifact(&self, artifact_id: &str) -> Vec<&PromotionRecord> {
+        self.promotions.iter().filter(|p| p.artifact_id == artifact_id).collect()
     }
 }
 
