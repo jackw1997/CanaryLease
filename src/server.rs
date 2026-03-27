@@ -11,6 +11,7 @@ use crate::controller::{Controller, ControllerError};
 use crate::core::artifact::Artifact;
 use crate::core::report::Report;
 use crate::core::score::RolloutDecision;
+use serde::Deserialize;
 
 /// Thread-safe shared controller state for use across axum handlers.
 ///
@@ -107,13 +108,73 @@ async fn submit_report(
     }
 }
 
+// ── Admin API ───────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct IssueLease {
+    node_id: String,
+    artifact_id: String,
+    ttl_seconds: i64,
+}
+
+#[derive(Deserialize)]
+struct CreateTask {
+    target_node: String,
+    artifact_id: String,
+    smoke_profile: String,
+}
+
+/// POST /admin/leases — issue a lease for a node.
+async fn admin_issue_lease(
+    State(ctrl): State<SharedController>,
+    Json(req): Json<IssueLease>,
+) -> Response {
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
+    match ctrl.issue_lease(&req.node_id, &req.artifact_id, req.ttl_seconds) {
+        Ok(lease) => (StatusCode::CREATED, Json(lease)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /admin/tasks — create a rollout task.
+async fn admin_create_task(
+    State(ctrl): State<SharedController>,
+    Json(req): Json<CreateTask>,
+) -> Response {
+    let mut ctrl = ctrl.lock().expect("controller lock poisoned");
+    match ctrl.create_rollout_task(&req.target_node, &req.artifact_id, &req.smoke_profile) {
+        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// GET /admin/reports/:artifact_id — list reports for an artifact.
+async fn admin_list_reports(
+    State(ctrl): State<SharedController>,
+    Path(artifact_id): Path<String>,
+) -> Response {
+    let ctrl = ctrl.lock().expect("controller lock poisoned");
+    let reports: Vec<&Report> = ctrl.list_reports_by_artifact(&artifact_id);
+    let owned: Vec<Report> = reports.into_iter().cloned().collect();
+    Json(owned).into_response()
+}
+
+/// GET /health — simple health check.
+async fn health() -> &'static str {
+    "ok"
+}
+
 /// Build the axum router with all v0 API routes.
 pub fn router(state: SharedController) -> Router {
     Router::new()
+        .route("/health", get(health))
         .route("/artifacts", post(register_artifact))
         .route("/nodes/:id/rollout-task", get(get_rollout_task))
         .route("/leases/:id/ack", post(ack_lease))
         .route("/reports", post(submit_report))
+        .route("/admin/leases", post(admin_issue_lease))
+        .route("/admin/tasks", post(admin_create_task))
+        .route("/admin/reports/:artifact_id", get(admin_list_reports))
         .with_state(state)
 }
 

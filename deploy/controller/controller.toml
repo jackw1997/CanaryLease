@@ -1,0 +1,7 @@
+# CanaryLease Controller Configuration
+# Runs on Mac mini (192.168.10.181)
+
+bind = "0.0.0.0:3100"
+default_lease_ttl = 900       # 15 min default lease
+soak_duration = 300            # 5 min soak observation
+log_level = "info"

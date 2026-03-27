@@ -1,0 +1,50 @@
+# CanaryLease Agent — mihomo (OpenWrt VM)
+# Runs on 192.168.10.254
+
+node_id = "openwrt-mihomo"
+controller_url = "http://192.168.10.181:3100"
+poll_interval = 30
+state_file = "/var/lib/canarylease/state.json"
+log_level = "info"
+soak_duration = 180
+rollback_command = "/etc/init.d/mihomo restart"
+
+[[smoke]]
+name = "mihomo-proxy-health"
+timeout_seconds = 20
+
+[[smoke.checks]]
+name = "process_alive"
+command = "pgrep -f mihomo"
+expect_exit = 0
+critical = true
+
+[[smoke.checks]]
+name = "http_proxy_port"
+command = "curl -x http://127.0.0.1:7890 -sf --connect-timeout 5 https://www.google.com -o /dev/null"
+expect_exit = 0
+critical = true
+
+[[smoke.checks]]
+name = "mixed_port_listen"
+command = "netstat -tlnp 2>/dev/null | grep -q ':7892' || ss -tlnp 2>/dev/null | grep -q ':7892'"
+expect_exit = 0
+critical = false
+
+[[smoke.checks]]
+name = "dns_resolve"
+command = "nslookup google.com 127.0.0.1 >/dev/null 2>&1"
+expect_exit = 0
+critical = true
+
+[[smoke.checks]]
+name = "tproxy_rules"
+command = "iptables -t nat -L PREROUTING 2>/dev/null | grep -qE 'REDIRECT|TPROXY' || nft list ruleset 2>/dev/null | grep -q 'redirect'"
+expect_exit = 0
+critical = false
+
+[[smoke.checks]]
+name = "e2e_connectivity"
+command = "curl -x http://127.0.0.1:7890 -sf --connect-timeout 8 https://httpbin.org/ip -o /dev/null && curl -sf --connect-timeout 5 https://www.baidu.com -o /dev/null"
+expect_exit = 0
+critical = true

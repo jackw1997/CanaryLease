@@ -1,0 +1,15 @@
+[Unit]
+Description=CanaryLease Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/canarylease-agent -c /etc/canarylease/agent.toml
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

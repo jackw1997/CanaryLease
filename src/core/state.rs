@@ -15,6 +15,8 @@ pub enum ExecutionState {
     SmokeTesting,
     /// Node completed local checks successfully.
     AcceptedLocal,
+    /// Node passed smoke and is under soak observation.
+    Soaking,
     /// Node restored stable baseline after failure or expiry.
     RolledBack,
     /// Node submitted final result to controller.
@@ -47,7 +49,10 @@ impl ExecutionState {
                 | (Switching, RolledBack)            // switch failed
                 | (SmokeTesting, AcceptedLocal)
                 | (SmokeTesting, RolledBack)         // smoke test failed
-                | (AcceptedLocal, Reported)
+                | (AcceptedLocal, Soaking)           // enter soak observation
+                | (AcceptedLocal, Reported)           // legacy: skip soak
+                | (Soaking, Reported)                // soak complete, report
+                | (Soaking, RolledBack)              // soak period anomaly
                 | (RolledBack, Reported)
                 | (_, Interrupted)                   // crash can happen from any non-terminal state
         )
@@ -65,6 +70,7 @@ mod tests {
         assert!(!ExecutionState::Idle.is_terminal());
         assert!(!ExecutionState::SmokeTesting.is_terminal());
         assert!(!ExecutionState::RolledBack.is_terminal());
+        assert!(!ExecutionState::Soaking.is_terminal());
     }
 
     #[test]
@@ -77,6 +83,7 @@ mod tests {
             Switching,
             SmokeTesting,
             AcceptedLocal,
+            Soaking,
             Reported,
         ];
         for pair in happy_path.windows(2) {
@@ -90,10 +97,16 @@ mod tests {
     }
 
     #[test]
+    fn valid_legacy_skip_soak() {
+        use ExecutionState::*;
+        assert!(AcceptedLocal.can_transition_to(&Reported));
+    }
+
+    #[test]
     fn valid_failure_path_transitions() {
         use ExecutionState::*;
-        // smoke test fails -> rollback -> reported
         assert!(SmokeTesting.can_transition_to(&RolledBack));
+        assert!(Soaking.can_transition_to(&RolledBack));
         assert!(RolledBack.can_transition_to(&Reported));
     }
 
@@ -107,6 +120,7 @@ mod tests {
             Switching,
             SmokeTesting,
             AcceptedLocal,
+            Soaking,
             RolledBack,
         ];
         for s in &non_terminal {
@@ -125,6 +139,7 @@ mod tests {
         assert!(!Reported.can_transition_to(&Idle));
         assert!(!SmokeTesting.can_transition_to(&LeaseAcquired));
         assert!(!ArtifactReady.can_transition_to(&AcceptedLocal));
+        assert!(!Soaking.can_transition_to(&Switching));
     }
 
     #[test]
@@ -132,7 +147,8 @@ mod tests {
         use ExecutionState::*;
         let all_states = [
             Idle, LeaseAcquired, ArtifactReady, Switching,
-            SmokeTesting, AcceptedLocal, RolledBack, Reported, Interrupted,
+            SmokeTesting, AcceptedLocal, Soaking, RolledBack,
+            Reported, Interrupted,
         ];
         for target in &all_states {
             assert!(

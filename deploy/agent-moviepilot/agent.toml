@@ -1,0 +1,38 @@
+# CanaryLease Agent — MoviePilot (NAS LXC)
+# Runs on 192.168.10.198
+
+node_id = "nas-moviepilot"
+controller_url = "http://192.168.10.181:3100"
+poll_interval = 30
+state_file = "/var/lib/canarylease/state.json"
+log_level = "info"
+soak_duration = 120
+rollback_command = "docker restart moviepilot"
+
+[[smoke]]
+name = "moviepilot-health"
+timeout_seconds = 15
+
+[[smoke.checks]]
+name = "http_liveness"
+command = "curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/"
+expect_exit = 0
+critical = true
+
+[[smoke.checks]]
+name = "api_health"
+command = "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/ | grep -qvE '^5'"
+expect_exit = 0
+critical = true
+
+[[smoke.checks]]
+name = "process_alive"
+command = "pgrep -f moviepilot || docker ps --filter name=moviepilot --format '{{.Status}}' | grep -q Up"
+expect_exit = 0
+critical = true
+
+[[smoke.checks]]
+name = "disk_space"
+command = "df /data 2>/dev/null | tail -1 | awk '{if ($5+0 > 95) exit 1}' || true"
+expect_exit = 0
+critical = false
